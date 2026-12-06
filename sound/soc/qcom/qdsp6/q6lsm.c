@@ -4,7 +4,8 @@
  *
  * Ported from the downstream techpack/audio dsp/q6lsm.c (Copyright (c) 2013-2019, The Linux Foundation): the
  * APR opcodes and packet layouts are theirs. Left out on purpose: several sessions, ACDB calibration and custom
- * topologies, SSR callbacks, the ALSA msm-lsm-client front end, look-ahead buffering (LAB) and debugfs. Policy (which
+ * topologies, SSR callbacks, the ALSA msm-lsm-client front end and debugfs. Look-ahead buffering (LAB) goes through
+ * ioctls instead of a PCM: the periods are one mapping, filled one at a time as msm-lsm-client queues them. Policy (which
  * module, which parameters, which AFE port) stays in userspace, as with the downstream sound-trigger HAL; the driver
  * only carries the commands, maps the memory the DSP reads out of band and queues the DSP's events for read().
  */
@@ -39,7 +40,10 @@
 #define LSM_SESSION_CMD_START				0x00012A86
 #define LSM_SESSION_CMD_STOP				0x00012A87
 #define LSM_SESSION_CMD_CLOSE_TX			0x00012A88
+#define LSM_SESSION_CMD_EOB				0x00012A89
+#define LSM_SESSION_CMD_READ				0x00012A8A
 #define LSM_SESSION_CMD_OPEN_TX_V2			0x00012A8B
+#define LSM_DATA_EVENT_READ_DONE			0x00012B02
 #define LSM_CMD_ADD_TOPOLOGIES				0x00012A8C
 #define LSM_SESSION_CMD_SET_PARAMS_V2			0x00012A8F
 #define LSM_SESSION_CMD_OPEN_TX_V3			0x00012A95
@@ -155,6 +159,24 @@ struct avs_cmd_shared_mem_unmap_regions {
 	u32 mem_map_handle;
 } __packed;
 
+struct lsm_cmd_read {
+	struct apr_hdr hdr;
+	u32 buf_addr_lsw;
+	u32 buf_addr_msw;
+	u32 mem_map_handle;
+	u32 buf_size;
+} __packed;
+
+/* LSM_DATA_EVENT_READ_DONE's payload */
+struct lsm_read_done {
+	u32 status;
+	u32 buf_addr_lsw;
+	u32 buf_addr_msw;
+	u32 mem_map_handle;
+	u32 total_size;
+	u32 offset;
+} __packed;
+
 /* Memory the DSP reads (a sound model, a large parameter), mapped for the session's lifetime. */
 struct q6lsm_buf {
 	struct list_head node;
@@ -189,6 +211,21 @@ struct q6lsm {
 	spinlock_t ev_lock;
 	struct q6lsm_event *events;
 	unsigned int ev_head, ev_count, ev_dropped;
+
+	struct q6lsm_buf *model;	/* the REGISTER_MODEL command's memory (app id sessions) */
+
+	/*
+	 * LAB: the periods (one mapping), a ring of the filled ones waiting for LAB_READ, and at most one period
+	 * queued to the DSP at a time (the next after the filled ones). Under lab_lock: the APR callback fills.
+	 */
+	struct q6lsm_buf *lab;
+	u32 lab_period, lab_periods;
+	u32 *lab_fill;			/* bytes the DSP wrote in each period */
+	unsigned int lab_head, lab_count;
+	bool lab_started, lab_queued;
+	int lab_error;
+	wait_queue_head_t lab_wait;
+	spinlock_t lab_lock;
 };
 
 static struct device *lsm_mem_dev;
@@ -266,6 +303,64 @@ static void q6lsm_queue_event(struct q6lsm *lsm, u32 opcode, const void *payload
 	wake_up_interruptible(&lsm->ev_wait);
 }
 
+/*
+ * Queue the period after the filled ones to the DSP, if none is queued, LAB runs and one is free. lab_lock held; also
+ * from the APR callback (apr_send_pkt does not sleep). The DSP answers with LSM_DATA_EVENT_READ_DONE.
+ */
+static void q6lsm_lab_queue(struct q6lsm *lsm)
+{
+	struct lsm_cmd_read cmd = {};
+	unsigned int i;
+	u64 addr;
+	int ret;
+
+	if (!lsm->lab_started || lsm->lab_queued || lsm->lab_error || lsm->lab_count == lsm->lab_periods)
+		return;
+	i = (lsm->lab_head + lsm->lab_count) % lsm->lab_periods;
+	addr = lsm->lab->dsp_addr + (u64)i * lsm->lab_period;
+	q6lsm_hdr(&cmd.hdr, sizeof(cmd), LSM_SESSION_CMD_READ);
+	cmd.buf_addr_lsw = lower_32_bits(addr);
+	cmd.buf_addr_msw = upper_32_bits(addr);
+	cmd.mem_map_handle = lsm->lab->handle;
+	cmd.buf_size = lsm->lab_period;
+	ret = apr_send_pkt(lsm->adev, (struct apr_pkt *)&cmd);
+	if (ret < 0) {
+		lsm->lab_error = ret;
+		return;
+	}
+	lsm->lab_queued = true;
+}
+
+/* LSM_DATA_EVENT_READ_DONE: the queued period is filled; the next one goes to the DSP if there is room. */
+static void q6lsm_lab_done(struct q6lsm *lsm, const struct apr_resp_pkt *data)
+{
+	const struct lsm_read_done *done = data->payload;
+	unsigned long flags;
+	unsigned int i;
+	u64 addr;
+
+	spin_lock_irqsave(&lsm->lab_lock, flags);
+	if (!lsm->lab_started || !lsm->lab_queued) {
+		spin_unlock_irqrestore(&lsm->lab_lock, flags);
+		return;
+	}
+	lsm->lab_queued = false;
+	i = (lsm->lab_head + lsm->lab_count) % lsm->lab_periods;
+	addr = lsm->lab->dsp_addr + (u64)i * lsm->lab_period;
+	if (data->payload_size < sizeof(*done) || done->status ||
+	    done->buf_addr_lsw != lower_32_bits(addr) || done->buf_addr_msw != upper_32_bits(addr)) {
+		dev_err(lsm->dev, "LAB read of period %u: status 0x%x\n", i,
+			data->payload_size < sizeof(*done) ? 0 : done->status);
+		lsm->lab_error = -EIO;
+	} else {
+		lsm->lab_fill[i] = min(done->total_size, lsm->lab_period);
+		lsm->lab_count++;
+		q6lsm_lab_queue(lsm);
+	}
+	spin_unlock_irqrestore(&lsm->lab_lock, flags);
+	wake_up_interruptible(&lsm->lab_wait);
+}
+
 static int q6lsm_callback(struct apr_device *adev, const struct apr_resp_pkt *data)
 {
 	struct q6lsm *lsm = dev_get_drvdata(&adev->dev);
@@ -275,6 +370,24 @@ static int q6lsm_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 
 	if (!lsm)
 		return 0;
+
+	if (opcode == LSM_DATA_EVENT_READ_DONE) {
+		q6lsm_lab_done(lsm, data);
+		return 0;
+	}
+	/* a LAB read is not waited for: a refusal ends the buffering's reads */
+	if (opcode == APR_BASIC_RSP_RESULT && data->payload_size >= 2 * sizeof(u32) &&
+	    payload[0] == LSM_SESSION_CMD_READ) {
+		if (payload[1]) {
+			dev_err(lsm->dev, "DSP refused a LAB read: status 0x%x\n", payload[1]);
+			spin_lock_irqsave(&lsm->lab_lock, flags);
+			lsm->lab_queued = false;
+			lsm->lab_error = -EIO;
+			spin_unlock_irqrestore(&lsm->lab_lock, flags);
+			wake_up_interruptible(&lsm->lab_wait);
+		}
+		return 0;
+	}
 
 	if (opcode == APR_BASIC_RSP_RESULT || opcode == LSM_SESSION_CMDRSP_SHARED_MEM_MAP_REGIONS) {
 		if (data->payload_size < sizeof(u32))
@@ -342,19 +455,26 @@ free:
 	return ret;
 }
 
-static void q6lsm_unmap_all(struct q6lsm *lsm)
+static void q6lsm_unmap(struct q6lsm *lsm, struct q6lsm_buf *buf)
 {
 	struct avs_cmd_shared_mem_unmap_regions cmd = {};
+
+	q6lsm_mmap_hdr(&cmd.hdr, sizeof(cmd), LSM_SESSION_CMD_SHARED_MEM_UNMAP_REGIONS);
+	cmd.mem_map_handle = buf->handle;
+	q6lsm_send(lsm, &cmd.hdr);
+	dma_free_coherent(lsm->mem_dev, buf->size, buf->cpu, buf->dma);
+	list_del(&buf->node);
+	kfree(buf);
+}
+
+static void q6lsm_unmap_all(struct q6lsm *lsm)
+{
 	struct q6lsm_buf *buf, *next;
 
-	list_for_each_entry_safe(buf, next, &lsm->bufs, node) {
-		q6lsm_mmap_hdr(&cmd.hdr, sizeof(cmd), LSM_SESSION_CMD_SHARED_MEM_UNMAP_REGIONS);
-		cmd.mem_map_handle = buf->handle;
-		q6lsm_send(lsm, &cmd.hdr);
-		dma_free_coherent(lsm->mem_dev, buf->size, buf->cpu, buf->dma);
-		list_del(&buf->node);
-		kfree(buf);
-	}
+	list_for_each_entry_safe(buf, next, &lsm->bufs, node)
+		q6lsm_unmap(lsm, buf);
+	lsm->model = NULL;
+	lsm->lab = NULL;
 }
 
 static int q6lsm_simple(struct q6lsm *lsm, u32 opcode)
@@ -514,7 +634,152 @@ static int q6lsm_register_model(struct q6lsm *lsm, const struct q6lsm_model *m)
 	cmd.model_addr_lsw = lower_32_bits(buf->dsp_addr);
 	cmd.model_addr_msw = upper_32_bits(buf->dsp_addr);
 	cmd.mem_map_handle = buf->handle;
-	return q6lsm_send(lsm, &cmd.hdr);
+	ret = q6lsm_send(lsm, &cmd.hdr);
+	if (ret) {
+		q6lsm_unmap(lsm, buf);
+		return ret;
+	}
+	if (lsm->model)		/* registered again without a deregistration: the DSP holds the new one */
+		q6lsm_unmap(lsm, lsm->model);
+	lsm->model = buf;
+	return 0;
+}
+
+static int q6lsm_deregister_model(struct q6lsm *lsm)
+{
+	int ret;
+
+	if (!lsm->opened)
+		return -ENOTCONN;
+	if (lsm->started)
+		return -EBUSY;
+	if (!lsm->model)
+		return -ENOENT;
+	ret = q6lsm_simple(lsm, LSM_SESSION_CMD_DEREGISTER_SOUND_MODEL);
+	if (ret)
+		return ret;
+	q6lsm_unmap(lsm, lsm->model);
+	lsm->model = NULL;
+	return 0;
+}
+
+static int q6lsm_lab_buffers(struct q6lsm *lsm, const struct q6lsm_lab *l)
+{
+	u32 *fill;
+	int ret;
+
+	if (!lsm->opened)
+		return -ENOTCONN;
+	if (lsm->lab)
+		return -EBUSY;
+	if (!l->periods || !l->period_bytes || l->period_bytes % sizeof(u32) ||
+	    (u64)l->periods * l->period_bytes > max_oob_bytes)
+		return -EINVAL;
+	fill = kcalloc(l->periods, sizeof(*fill), GFP_KERNEL);
+	if (!fill)
+		return -ENOMEM;
+	ret = q6lsm_map(lsm, NULL, (size_t)l->periods * l->period_bytes, &lsm->lab);
+	if (ret) {
+		kfree(fill);
+		return ret;
+	}
+	kfree(lsm->lab_fill);
+	lsm->lab_fill = fill;
+	lsm->lab_period = l->period_bytes;
+	lsm->lab_periods = l->periods;
+	return 0;
+}
+
+static int q6lsm_lab_start(struct q6lsm *lsm)
+{
+	unsigned long flags;
+	int ret;
+
+	if (!lsm->started)
+		return -ENOTCONN;
+	if (!lsm->lab)
+		return -ENOBUFS;
+	spin_lock_irqsave(&lsm->lab_lock, flags);
+	if (lsm->lab_started) {
+		spin_unlock_irqrestore(&lsm->lab_lock, flags);
+		return -EBUSY;
+	}
+	lsm->lab_head = lsm->lab_count = 0;
+	lsm->lab_queued = false;
+	lsm->lab_error = 0;
+	lsm->lab_started = true;
+	q6lsm_lab_queue(lsm);
+	ret = lsm->lab_error;
+	if (ret)
+		lsm->lab_started = false;
+	spin_unlock_irqrestore(&lsm->lab_lock, flags);
+	return ret;
+}
+
+/* The DSP's end of buffering; readers waiting get 0. Detection goes on. */
+static int q6lsm_lab_stop(struct q6lsm *lsm)
+{
+	unsigned long flags;
+	bool was;
+
+	spin_lock_irqsave(&lsm->lab_lock, flags);
+	was = lsm->lab_started;
+	lsm->lab_started = false;
+	lsm->lab_queued = false;
+	spin_unlock_irqrestore(&lsm->lab_lock, flags);
+	wake_up_interruptible(&lsm->lab_wait);
+	return was ? q6lsm_simple(lsm, LSM_SESSION_CMD_EOB) : 0;
+}
+
+static bool q6lsm_lab_ready(struct q6lsm *lsm)
+{
+	return READ_ONCE(lsm->lab_count) || !READ_ONCE(lsm->lab_started) || READ_ONCE(lsm->lab_error);
+}
+
+/*
+ * The oldest filled period, at most r->size bytes of it: the count, 0 once the buffering stopped, -ETIMEDOUT. Not
+ * under the session's lock: LAB_STOP and the session's other ioctls go on while a reader waits.
+ */
+static long q6lsm_lab_read(struct q6lsm *lsm, const struct q6lsm_lab_read *r)
+{
+	unsigned long flags;
+	unsigned int i;
+	long left;
+	u32 n;
+
+	if (!lsm->lab)
+		return -ENOBUFS;
+	if (r->timeout_ms) {
+		left = wait_event_interruptible_timeout(lsm->lab_wait, q6lsm_lab_ready(lsm),
+							msecs_to_jiffies(r->timeout_ms));
+		if (!left)
+			return -ETIMEDOUT;
+	} else {
+		left = wait_event_interruptible(lsm->lab_wait, q6lsm_lab_ready(lsm));
+	}
+	if (left < 0)
+		return left;
+
+	spin_lock_irqsave(&lsm->lab_lock, flags);
+	if (!lsm->lab_count) {
+		left = lsm->lab_error;
+		spin_unlock_irqrestore(&lsm->lab_lock, flags);
+		return left;
+	}
+	i = lsm->lab_head;
+	n = min(lsm->lab_fill[i], r->size);
+	spin_unlock_irqrestore(&lsm->lab_lock, flags);
+
+	/* the period stays out of the DSP's hands until it is given back below */
+	if (copy_to_user(u64_to_user_ptr(r->data), lsm->lab->cpu + (size_t)i * lsm->lab_period, n))
+		return -EFAULT;
+
+	spin_lock_irqsave(&lsm->lab_lock, flags);
+	lsm->lab_head = (lsm->lab_head + 1) % lsm->lab_periods;
+	lsm->lab_count--;
+	q6lsm_lab_queue(lsm);
+	spin_unlock_irqrestore(&lsm->lab_lock, flags);
+	return n;
 }
 
 /*
@@ -554,6 +819,7 @@ static int q6lsm_add_topologies(struct q6lsm *lsm, const struct q6lsm_model *m)
 /* Back to nothing: stopped, closed, every mapping gone. Errors are logged; the DSP's state is reset anyway. */
 static void q6lsm_teardown(struct q6lsm *lsm)
 {
+	q6lsm_lab_stop(lsm);
 	if (lsm->started)
 		q6lsm_simple(lsm, LSM_SESSION_CMD_STOP);
 	lsm->started = false;
@@ -561,6 +827,9 @@ static void q6lsm_teardown(struct q6lsm *lsm)
 		q6lsm_simple(lsm, LSM_SESSION_CMD_CLOSE_TX);
 	lsm->opened = false;
 	q6lsm_unmap_all(lsm);
+	kfree(lsm->lab_fill);
+	lsm->lab_fill = NULL;
+	lsm->lab_period = lsm->lab_periods = 0;
 }
 
 static long q6lsm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
@@ -571,6 +840,8 @@ static long q6lsm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		struct q6lsm_open open;
 		struct q6lsm_param param;
 		struct q6lsm_model model;
+		struct q6lsm_lab lab;
+		struct q6lsm_lab_read lab_read;
 	} a;
 	long ret;
 
@@ -579,6 +850,8 @@ static long q6lsm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	if ((_IOC_DIR(cmd) & _IOC_WRITE) &&
 	    (_IOC_SIZE(cmd) > sizeof(a) || copy_from_user(&a, uarg, _IOC_SIZE(cmd))))
 		return -EFAULT;
+	if (cmd == Q6LSM_IOC_LAB_READ)	/* waits: not under the session's lock */
+		return q6lsm_lab_read(lsm, &a.lab_read);
 
 	mutex_lock(&lsm->lock);
 	switch (cmd) {
@@ -600,9 +873,22 @@ static long q6lsm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			lsm->started = true;
 		break;
 	case Q6LSM_IOC_STOP:
+		q6lsm_lab_stop(lsm);
 		ret = lsm->started ? q6lsm_simple(lsm, LSM_SESSION_CMD_STOP) : 0;
 		if (!ret)
 			lsm->started = false;
+		break;
+	case Q6LSM_IOC_DEREGISTER_MODEL:
+		ret = q6lsm_deregister_model(lsm);
+		break;
+	case Q6LSM_IOC_LAB_BUFFERS:
+		ret = q6lsm_lab_buffers(lsm, &a.lab);
+		break;
+	case Q6LSM_IOC_LAB_START:
+		ret = q6lsm_lab_start(lsm);
+		break;
+	case Q6LSM_IOC_LAB_STOP:
+		ret = q6lsm_lab_stop(lsm);
 		break;
 	default:
 		ret = -ENOTTY;
@@ -714,8 +1000,10 @@ static int q6lsm_probe(struct apr_device *adev)
 	INIT_LIST_HEAD(&lsm->bufs);
 	init_waitqueue_head(&lsm->cmd_wait);
 	init_waitqueue_head(&lsm->ev_wait);
+	init_waitqueue_head(&lsm->lab_wait);
 	spin_lock_init(&lsm->cmd_lock);
 	spin_lock_init(&lsm->ev_lock);
+	spin_lock_init(&lsm->lab_lock);
 	dev_set_drvdata(dev, lsm);
 
 	lsm->misc.minor = MISC_DYNAMIC_MINOR;

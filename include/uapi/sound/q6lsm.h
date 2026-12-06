@@ -10,6 +10,8 @@
  *   Q6LSM_IOC_REGISTER_MODEL  the legacy sound model command (sessions opened without a topology)
  *   Q6LSM_IOC_START
  *   read()/poll()             one struct q6lsm_event per DSP event (a detection, among others)
+ *   Q6LSM_IOC_LAB_*           after a detection, the audio the DSP buffered around the keyword, then the live audio
+ *                             (look-ahead buffering; switched on with SET_PARAM before the start)
  *   Q6LSM_IOC_STOP
  *   close()                   stops and closes the session, unmaps and frees its memory
  */
@@ -80,5 +82,36 @@ struct q6lsm_event {
  */
 #define Q6LSM_TOPOLOGIES_LSM	(1 << 0)
 #define Q6LSM_IOC_ADD_TOPOLOGIES	_IOW(Q6LSM_IOC_MAGIC, 0x06, struct q6lsm_model)
+
+/*
+ * Look-ahead buffering (LAB). Userspace switches it on before the start with SET_PARAM (LSM_PARAM_ID_LAB_ENABLE and
+ * LSM_PARAM_ID_LAB_CONFIG on the session's module) and gives the driver its periods once per session (LAB_BUFFERS:
+ * one mapping the DSP writes into). After a detection event, LAB_START makes the DSP fill the periods, one at a time:
+ * first what it kept from before the detection, then the live audio, in the session's format. LAB_READ returns the
+ * oldest filled period (at most size bytes; the return value is the count, 0 after LAB_STOP); a period comes back to
+ * the DSP once read. When every period is full the DSP waits for a read. LAB_STOP ends the buffering (the DSP's end
+ * of buffering): detection goes on.
+ */
+struct q6lsm_lab {
+	__u32 period_bytes;
+	__u32 periods;
+};
+
+struct q6lsm_lab_read {
+	__u64 data;		/* user pointer */
+	__u32 size;		/* bytes at data */
+	__u32 timeout_ms;	/* 0: wait until a period is filled or the buffering stops */
+};
+
+#define Q6LSM_IOC_LAB_BUFFERS		_IOW(Q6LSM_IOC_MAGIC, 0x07, struct q6lsm_lab)
+#define Q6LSM_IOC_LAB_START		_IO(Q6LSM_IOC_MAGIC, 0x08)
+#define Q6LSM_IOC_LAB_READ		_IOW(Q6LSM_IOC_MAGIC, 0x09, struct q6lsm_lab_read)
+#define Q6LSM_IOC_LAB_STOP		_IO(Q6LSM_IOC_MAGIC, 0x0a)
+/*
+ * Sessions opened by app id: the sound model REGISTER_MODEL gave goes again (LSM_SESSION_CMD_DEREGISTER_SOUND_MODEL)
+ * and its memory is unmapped, so another one can be registered on the stopped session. Topology sessions deregister
+ * with SET_PARAM (the module's deregister parameter).
+ */
+#define Q6LSM_IOC_DEREGISTER_MODEL	_IO(Q6LSM_IOC_MAGIC, 0x0b)
 
 #endif /* _UAPI__SOUND_Q6LSM_H */
