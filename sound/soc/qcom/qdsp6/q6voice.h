@@ -49,5 +49,8 @@ u32 q6voice_get_param(struct q6voice *v, enum q6voice_path_type path,
 		      enum q6voice_param param);
 void q6voice_set_param(struct q6voice *v, enum q6voice_path_type path,
 		       enum q6voice_param param, u32 val);
+bool q6voice_get_tx_mute(struct q6voice *v, enum q6voice_path_type path);
+int q6voice_set_tx_mute(struct q6voice *v, enum q6voice_path_type path,
+			bool mute);
 
 #endif /*_Q6_VOICE_H */
