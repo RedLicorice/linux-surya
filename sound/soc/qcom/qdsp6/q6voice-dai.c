@@ -312,7 +312,40 @@ static int q6voice_put_param_kctrl(struct snd_kcontrol *kcontrol,
 	return 1;
 }
 
+/*
+ * The call's uplink as an ALSA capture switch (1 on, 0 muted), so a sound
+ * server can use it as its source's hardware mute (UCM CaptureMixerElem
+ * "Voice TX"). Takes effect at once during a call, and at the next one.
+ */
+static int q6voice_get_tx_switch(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct q6voice *v = snd_soc_component_get_drvdata(c);
+
+	ucontrol->value.integer.value[0] =
+		!q6voice_get_tx_mute(v, Q6VOICE_PATH_VOICE);
+	return 0;
+}
+
+static int q6voice_put_tx_switch(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct q6voice *v = snd_soc_component_get_drvdata(c);
+	bool mute = !ucontrol->value.integer.value[0];
+	int ret;
+
+	if (q6voice_get_tx_mute(v, Q6VOICE_PATH_VOICE) == mute)
+		return 0;
+
+	ret = q6voice_set_tx_mute(v, Q6VOICE_PATH_VOICE, mute);
+	return ret ? ret : 1;
+}
+
 static const struct snd_kcontrol_new q6voice_controls[] = {
+	SOC_SINGLE_EXT("Voice TX Capture Switch", SND_SOC_NOPM, 0, 1, 0,
+		       q6voice_get_tx_switch, q6voice_put_tx_switch),
 	SOC_SINGLE_EXT("Voice TX Topology", Q6VOICE_TX_TOPOLOGY, 0, INT_MAX, 0,
 		       q6voice_get_param_kctrl, q6voice_put_param_kctrl),
 	SOC_SINGLE_EXT("Voice RX Topology", Q6VOICE_RX_TOPOLOGY, 0, INT_MAX, 0,

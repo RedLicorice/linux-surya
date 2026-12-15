@@ -50,6 +50,13 @@ struct q6voice_path {
 	int tx_port, rx_port;
 	/* the board's data for the next call (q6voice_param), set by userspace */
 	u32 params[Q6VOICE_PARAM_COUNT];
+	/*
+	 * The uplink mute the user asked for. The call's microphone audio never
+	 * reaches the CPU, so muting a capture stream there does not reach the
+	 * far end; the stream session is told instead, at call start and
+	 * whenever this changes during the call.
+	 */
+	bool tx_mute;
 	/* Serialize access to voice path session */
 	struct mutex lock;
 	struct q6voice_path_runtime *runtime;
@@ -89,6 +96,8 @@ struct q6voice {
 /* Vendor defaults: a short ramp for volume, a long one for mute. */
 #define Q6VOICE_VOLUME_RAMP_MS	20
 #define Q6VOICE_MUTE_RAMP_MS	500
+/* The user's mute during a call: the vendor HAL's DEFAULT_MUTE_RAMP_DURATION_MS */
+#define Q6VOICE_USER_MUTE_RAMP_MS	20
 
 /*
  * Which of the two create commands the vocproc expects. They carry the same
@@ -488,20 +497,23 @@ configured:
 
 
 	/*
-	 * Android sets receive volume and clears the CVS transmit stream mute
-	 * before starting voice. Neither command is fatal: the call is still
-	 * established without it, just inaudible, and saying so beats refusing
-	 * to start.
+	 * Android sets receive volume and sets the CVS transmit stream mute
+	 * (cleared unless the user muted) before starting voice. Neither
+	 * command is fatal: the call is still established without it, just
+	 * inaudible, and saying so beats refusing to start.
 	 */
 	ret = q6cvp_set_rx_volume(cvp, p->v->rx_volume_step,
 				  Q6VOICE_VOLUME_RAMP_MS);
 	if (ret)
 		dev_warn(dev, "failed to set rx volume: %d\n", ret);
 
-	ret = q6cvs_set_mute(cvs, VSS_IVOLUME_DIRECTION_TX, false,
+	ret = q6cvs_set_mute(cvs, VSS_IVOLUME_DIRECTION_TX, p->tx_mute,
 			     Q6VOICE_MUTE_RAMP_MS);
 	if (ret)
-		dev_warn(dev, "failed to unmute tx stream: %d\n", ret);
+		dev_warn(dev, "failed to set tx stream mute %d: %d\n",
+			 p->tx_mute, ret);
+	else if (p->tx_mute)
+		dev_info(dev, "call starts with the uplink muted\n");
 
 started:
 	ret = q6mvm_start(mvm, true);
@@ -770,6 +782,53 @@ void q6voice_set_param(struct q6voice *v, enum q6voice_path_type path,
 	mutex_unlock(&p->lock);
 }
 EXPORT_SYMBOL_GPL(q6voice_set_param);
+
+bool q6voice_get_tx_mute(struct q6voice *v, enum q6voice_path_type path)
+{
+	struct q6voice_path *p = &v->paths[path];
+	bool mute;
+
+	mutex_lock(&p->lock);
+	mute = p->tx_mute;
+	mutex_unlock(&p->lock);
+	return mute;
+}
+EXPORT_SYMBOL_GPL(q6voice_get_tx_mute);
+
+/*
+ * Mute or unmute the call's uplink: remembered for the next call, and sent to
+ * the running call's stream session (VSS_IVOLUME_CMD_MUTE_V2), as the vendor's
+ * voc_set_tx_mute() does.
+ */
+int q6voice_set_tx_mute(struct q6voice *v, enum q6voice_path_type path,
+			bool mute)
+{
+	struct q6voice_path *p = &v->paths[path];
+	struct q6voice_session *cvs;
+	int ret = 0;
+
+	mutex_lock(&p->lock);
+	p->tx_mute = mute;
+	if (!p->runtime || p->runtime->started != 3 ||
+	    p->runtime->setup_level > 0)
+		goto out;
+
+	cvs = p->runtime->sessions[Q6VOICE_SERVICE_CVS];
+	if (!cvs)
+		goto out;
+
+	ret = q6cvs_set_mute(cvs, VSS_IVOLUME_DIRECTION_TX, mute,
+			     Q6VOICE_USER_MUTE_RAMP_MS);
+	if (ret)
+		dev_err(v->dev, "failed to %s the uplink: %d\n",
+			mute ? "mute" : "unmute", ret);
+	else
+		dev_info(v->dev, "uplink %s\n", mute ? "muted" : "unmuted");
+out:
+	mutex_unlock(&p->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6voice_set_tx_mute);
 
 MODULE_AUTHOR("Stephan Gerhold <stephan@gerhold.net>");
 MODULE_DESCRIPTION("Q6Voice driver");
