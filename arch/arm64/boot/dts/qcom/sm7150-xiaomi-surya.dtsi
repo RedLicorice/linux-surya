@@ -375,7 +375,7 @@
 	/*
 	 * Depth 2MP (OmniVision OV02B1B, D-PHY, 1 lane on CSIPHY2, shared with the macro camera:
 	 * the depth camera is on lanes 0-1, the macro on 2-3). 8-bit address 0x78 in the CamX
-	 * module. Its MCLK is the front camera's (MCLK0, the front driver sets the pin up).
+	 * module. Its MCLK is the front camera's (MCLK0, its pin muxed by the tlmm hog below).
 	 */
 	camera@3c {
 		compatible = "ovti,ov02b1b";
@@ -570,6 +570,22 @@
 };
 
 &tlmm {
+	/*
+	 * MCLK0 (gpio13) feeds two sensors, the front S5K3T2 and the depth OV02B1B. A pin can be muxed
+	 * by one device only, so tlmm itself holds it: with the mux in the front camera's state, a depth
+	 * probe before the front one had no clock and failed its chip-id read (-ENXIO), and the CAMSS
+	 * notifier then never completed, leaving no camera at all (r16, 2026-12-17).
+	 */
+	pinctrl-names = "default";
+	pinctrl-0 = <&cam_mclk0_default>;
+
+	cam_mclk0_default: cam-mclk0-default-state {
+		pins = "gpio13";
+		function = "cam_mclk";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
 	cam_rear_default: cam-rear-default-state {
 		mclk-pins {
 			pins = "gpio14";
@@ -586,20 +602,12 @@
 		};
 	};
 
+	/* front reset; its MCLK0 pin is the tlmm hog's */
 	cam_front_default: cam-front-default-state {
-		mclk-pins {
-			pins = "gpio13";
-			function = "cam_mclk";
-			drive-strength = <2>;
-			bias-disable;
-		};
-
-		gpio-pins {
-			pins = "gpio23";
-			function = "gpio";
-			drive-strength = <2>;
-			bias-disable;
-		};
+		pins = "gpio23";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
 	};
 
 	cam_ultra_default: cam-ultra-default-state {
