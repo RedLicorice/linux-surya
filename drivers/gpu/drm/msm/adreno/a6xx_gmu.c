@@ -44,6 +44,14 @@ static irqreturn_t a6xx_gmu_irq(int irq, void *data)
 	gmu_write(gmu, REG_A6XX_GMU_AO_HOST_INTERRUPT_CLR, status);
 
 	if (status & A6XX_GMU_AO_HOST_INTERRUPT_STATUS_WDOG_BITE) {
+		/*
+		 * The bite stays asserted until the GMU is reset: clearing the
+		 * status does not stop it. Mask it, or it fires without end
+		 * until recovery gets there. a6xx_gmu_resume() unmasks it.
+		 */
+		gmu_rmw(gmu, REG_A6XX_GMU_AO_HOST_INTERRUPT_MASK, 0,
+			A6XX_GMU_AO_HOST_INTERRUPT_STATUS_WDOG_BITE);
+
 		dev_err_ratelimited(gmu->dev, "GMU watchdog expired\n");
 
 		a6xx_gmu_fault(gmu);
