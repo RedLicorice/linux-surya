@@ -3219,7 +3219,7 @@
 				      "core",
 				      "xo";
 
-			interconnects = <&aggre2_noc MASTER_SDCC_2 QCOM_ICC_TAG_ALWAYS
+			interconnects = <&aggre1_noc MASTER_SDCC_2 QCOM_ICC_TAG_ALWAYS
 					 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>,
 					<&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ALWAYS
 					 &config_noc SLAVE_SDCC_2 QCOM_ICC_TAG_ALWAYS>;
