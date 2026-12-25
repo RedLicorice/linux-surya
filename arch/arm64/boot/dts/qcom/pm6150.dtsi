@@ -61,6 +61,12 @@
 				bias-pull-up;
 				status = "disabled";
 			};
+
+			watchdog {
+				compatible = "qcom,pm8916-wdt";
+				interrupts = <0x0 0x8 6 IRQ_TYPE_EDGE_RISING>;
+				timeout-sec = <120>;
+			};
 		};
 
 		pm6150_charger: charger@1000 {
